@@ -7,6 +7,8 @@ StartLimitBurst=5
 
 [Service]
 Environment=SKY_FPS=30
+# SKY_HUD=0: just the sky. Remove this line for the clock and forecast panel
+Environment=SKY_HUD=0
 # Laptops with a second NVIDIA chip: uncomment to draw on it instead of the built-in graphics
 #Environment=__NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia
 ExecStartPre=/bin/sleep 3

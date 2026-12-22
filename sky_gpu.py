@@ -5,9 +5,11 @@ The GPU works out every pixel, cloud, star, raindrop, snowflake and aurora ray i
 fetches live data and sends a few numbers per frame. sky.py supplies the astronomy and space weather.
 
 Location: ~/.config/sky-wallpaper/location.conf  ("LAT LON").
-Env: SKY_FPS (30), SKY_HUD=0 hides the text, SKY_SHOT=f.png saves a frame and exits, SKY_BENCH=secs
+Env: SKY_FPS (30), SKY_PANEL=0 hides the forecast panel, SKY_HUD=0 hides all text, SKY_SHOT=f.png saves a frame and exits, SKY_BENCH=secs
 Tests: SKY_CLOUDS=low,mid,high (0-100), FACE_WEATHER=rain|snow|storm[:0..1], FACE_SKY_TIME, FACE_AURORA,
        FACE_METEORS, FACE_ISS=1, FACE_VITALS
+       SKY_UV=0-11, SKY_AQI=0-300, SKY_SOLARWIND=km/s, SKY_KPMAX=0-9, SKY_SNOW=metres, SKY_ICE=0-1
+Time-lapse of the next 24 h of the real forecast: start with SKY_DEMO=1, or send the running one SIGUSR1.
 """
 import json
 import math
@@ -26,14 +28,20 @@ import moderngl
 import numpy as np
 
 import sky
+from panel import Forecast, Panel
 
 FPS = float(os.environ.get("SKY_FPS", "30"))
 HUD = os.environ.get("SKY_HUD", "1") != "0"
+PANEL = HUD and os.environ.get("SKY_PANEL", "1") != "0"
+TRAVEL = sky._env_float("SKY_TRAVEL")                      # testing: freeze the floor at this distance
+DEMO_SECS = float(os.environ.get("SKY_DEMO_SECS", "72"))
 SHOT, BENCH = os.environ.get("SKY_SHOT"), float(os.environ.get("SKY_BENCH", "0"))
 CONF = Path(os.environ.get("SKY_CONF") or Path.home() / ".config/sky-wallpaper/location.conf")
 sky.CACHE = Path.home() / ".cache/sky-wallpaper"
 TAU = 2 * math.pi
 N_RAIN, N_SNOW = 700, 500
+CLOUD_DIV = float(os.environ.get("SKY_CLOUD_DIV", "2"))       # clouds at 1/2 resolution
+CLOUD_EVERY = int(os.environ.get("SKY_CLOUD_EVERY", "2"))    # and redrawn every 2nd frame
 SEC = np.array((180, 25, 45)) / 255
 # measured on the shader's own noise: threshold that covers this share of the visible sky, per layer
 COVER = (0, .05, .1, .2, .3, .4, .5, .6, .7, .8, .9, .97, 1)
@@ -131,21 +139,19 @@ float h2(ivec2 p){ return float(uh(uvec2(p)) >> 8u) / 16777215.0; }
 QUAD_VS = """#version 330
 void main(){ gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1)*4.0 - 1.0, 0.0, 1.0); }"""
 
-SKY_FS = COMMON + """
+NOISE = """float vn(vec2 p){                                   // value noise, repeats every 256 cells
+  ivec2 i = ivec2(floor(p)); vec2 f = fract(p); f = f*f*(3.0-2.0*f);
+  #define N(a) h2((i+a) & 255)
+  return mix(mix(N(ivec2(0,0)),N(ivec2(1,0)),f.x), mix(N(ivec2(0,1)),N(ivec2(1,1)),f.x), f.y); }
+"""
+SKY_FS = COMMON + NOISE + """
+uniform sampler2D clouds; uniform float cloud_on;
 uniform vec3 top_c, hor_c, floor_c; uniform float grid, floor_k, hor_k;
 uniform vec3 sun; uniform float sun_k;             // x, y, radius
 uniform vec4 moon; uniform float moon_k, moon_dark; // x, y, radius, phase angle
 uniform float star_k, twinkle; uniform float aur_k; uniform vec4 aph; uniform vec3 aph2;
-uniform vec3 cthr, cveil, coff; uniform float cmorph, day, fog;
+uniform float travel, fog, ground, ice, uvk, rayph, haze, chance, day, gold_k; uniform vec3 gold_c, marks;
 out vec4 frag;
-
-float vn(vec2 p){                                   // value noise, repeats every 256 cells
-  ivec2 i = ivec2(floor(p)); vec2 f = fract(p); f = f*f*(3.0-2.0*f);
-  #define N(a) h2((i+a) & 255)
-  return mix(mix(N(ivec2(0,0)),N(ivec2(1,0)),f.x), mix(N(ivec2(0,1)),N(ivec2(1,1)),f.x), f.y); }
-float fbm(vec2 p){ float s = 0.0, a = 0.5;
-  for(int i=0;i<OCT;i++){ s += a*vn(p); p = p*2.0 + vec2(37.0, 17.0 + cmorph*float(i & 1)); a *= 0.5; }
-  return s; }
 
 vec3 aurora(vec2 p){
   vec3 c = vec3(0.0); float xx = p.x/res.x;
@@ -189,7 +195,7 @@ void main(){
       float illum = 0.5-0.5*cos(moon.w), aa = 1.2/moon.z, disc = smoothstep(1.0+aa,1.0-aa,md/moon.z);
       float lit = disc*smoothstep(-aa*1.5,aa*1.5, n.x*side-cos(moon.w)*lim);
       c = mix(c, mix(sky,vec3(0.27,0.24,0.43),0.4), disc*moon_dark);
-      float crater = 0.86+0.14*smoothstep(0.35,0.6,vn(n*2.6+80.0));
+      float crater = 0.90+0.10*smoothstep(0.3,0.7,vn(n*2.3+80.0)*0.6+vn(n*6.0+30.0)*0.4);
       c = mix(c, vec3(0.92,0.90,1.0)*crater, lit*moon_k);
       c += vec3(0.47,0.43,0.75)*0.34*moon_k*moon_dark*(0.3+illum)*exp(-max(md/moon.z-1.0,0.0)*0.95)*(1.0-disc);
     }
@@ -202,11 +208,67 @@ void main(){
       float on = gap > 0.0 ? smoothstep(gap-aw,gap+aw,fract(sl)) : 1.0;
       c = mix(c, mix(vec3(1.0,0.84,0.35),vec3(1.0,0.12,0.47),q), smoothstep(1.0+1.2/sun.z,1.0-1.2/sun.z,sd)*on*sun_k);
     }
+    // UV: rays around the sun
+    if(uvk > 0.01 && sun_k > 0.0){
+      vec2 v = p-sun.xy; float an = atan(v.y,v.x);
+      float ry = pow(0.5+0.5*sin(an*14.0+rayph),3.0)+0.8*pow(0.5+0.5*sin(an*9.0-rayph+1.0),4.0);
+      c += vec3(1.0,0.74,0.46)*uvk*ry*0.42*sun_k*smoothstep(0.95,1.2,sd)*exp(-max(sd-1.0,0.0)*mix(1.5,0.38,uvk));
+    }
+    // sunrise and sunset light, and a soft marker where each happens today
+    c += gold_c*gold_k*exp(-pow(e*3.0,1.3))*exp(-abs(p.x-sun.x)/(0.34*res.x));
+    float up = exp(-(hz-p.y)/(46.0*u));
+    c += marks.z*up*(vec3(1.0,0.72,0.30)*exp(-abs(p.x-marks.x)/(11.0*u))+vec3(0.85,0.25,1.0)*exp(-abs(p.x-marks.y)/(11.0*u)));
+    // northern lights chance: green glow low on the horizon
+    if(chance > 0.01) c += vec3(0.10,0.80,0.45)*chance*0.34*exp(-e*6.5)*(0.45+0.75*vn(vec2(p.x/res.x*7.0+aph2.y*0.4,aph2.z*0.3)));
     if(aur_k > 0.01) c += aurora(p);
+    if(cloud_on > 0.5){ vec4 k = texture(clouds, vec2(p.x/res.x, 1.0-p.y/hz)); c = c*(1.0-k.a)+k.rgb; }
+    c = mix(c, vec3(0.46,0.29,0.14)*(0.22+0.78*day), haze*exp(-e*mix(6.0,2.0,haze)));  // air quality
+    c = mix(c, hor_c*0.8+vec3(0.03), fog*(0.35+0.5*(1.0-e)));
+    c += vec3(0.14,0.03,0.08)*flash;
+    c += floor_c*hor_k*0.8*exp(-(hz-p.y)/(7.0*u));   // horizon glow
+  } else {
+    float s = (p.y-hz)/(res.y-hz), f = pow(s, 1.0/2.2);
+    c = vec3(0.012,0.004,0.024) + vec3(0.09,0.02,0.05)*flash;
+    float gy = f*14.0-grid, wy = max(fwidth(f*14.0),1e-4), dy = abs(fract(gy+0.5)-0.5)/wy;
+    float lx = (p.x-res.x*0.5)/(res.x*(0.02+0.14*s)), wx = 1.0/(res.x*(0.02+0.14*s)), dx = abs(fract(lx+0.5)-0.5)/wx;
+    float hw = max(0.8,u), near = smoothstep(0.0,0.05,s);
+    c += floor_c*floor_k*(0.3+f)*(smoothstep(hw+0.8,hw-0.6,dy)+0.22*exp(-dy/(5.0*u)))*min(1.0,0.25/wy+near*0.3);
+    if(abs(lx) < 24.5) c += vec3(0.227,0.047,0.086)*pk*(1.0+2.5*flash)*(smoothstep(hw+0.8,hw-0.6,dx)+0.2*exp(-dx/(5.0*u)));
+    if(ground > 0.0){                                // snow on the ground: pale drifts over the grid
+      vec2 g = vec2(lx*0.9, f*14.0-travel);
+      c += vec3(0.30,0.30,0.42)*ground*smoothstep(0.42,0.85,vn(g+64.0)*0.65+vn(g*3.0+20.0)*0.35)*(0.25+0.75*s)*(0.35+0.65*near);
+    }
+    if(ice > 0.0){                                   // freezing rain: glazed grid with slow glints
+      vec2 g = vec2(lx*5.0, (f*14.0-travel)*5.0); ivec2 id = ivec2(floor(g)); float r = h2(id & 255);
+      float tw = pow(0.5+0.5*sin(twinkle*(1.0+floor(r*3.0))+r*40.0),6.0);
+      c += vec3(0.55,0.85,1.0)*ice*near*(0.05+0.10*vn(g*0.4)+step(0.80,r)*tw*0.9*smoothstep(0.45,0.0,length(fract(g)-0.5)));
+    }
+    c += marks.z*0.5*exp(-(p.y-hz)/(16.0*u))*(vec3(1.0,0.72,0.30)*exp(-abs(p.x-marks.x)/(16.0*u))+vec3(0.85,0.25,1.0)*exp(-abs(p.x-marks.y)/(16.0*u)));
+    c += floor_c*hor_k*exp(-(p.y-hz)/(9.0*u));
+    c += vec3(1.0,0.25,0.35)*sun_k*0.10*exp(-abs(p.x-sun.x)/(sun.z*1.4))*exp(-s*3.0);  // sun on the floor
+    c = mix(c, hor_c*0.6, fog*0.45*exp(-s*3.0));
+  }
+  c *= pk;
+  if(mod(floor(p.y), max(3.0,floor(4.0*u))) < 1.0) c *= 0.55;                          // scanlines
+  c += (h2(ivec2(gl_FragCoord.xy))-0.5)/255.0;                                         // no banding
+  frag = vec4(c, 1.0);
+}"""
+
+# Clouds are the heavy part: drawn at a lower resolution into a texture (colour already times opacity)
+CLOUD_FS = COMMON + NOISE + """
+uniform vec2 csize; uniform vec3 hor_c, sun; uniform vec4 moon; uniform float sun_k, moon_k, moon_dark, aur_k;
+uniform vec3 cthr, cveil, coff; uniform float cmorph, day;
+out vec4 frag;
+float fbm(vec2 p){ float s = 0.0, a = 0.5;
+  for(int i=0;i<OCT;i++){ s += a*vn(p); p = p*2.0 + vec2(37.0, 17.0 + cmorph*float(i & 1)); a *= 0.5; }
+  return s; }
+void main(){
+    vec2 p = vec2(gl_FragCoord.x/csize.x*res.x, (1.0-gl_FragCoord.y/csize.y)*hz);
+    float e = 1.0-p.y/hz; vec4 o = vec4(0.0);
     // clouds: three layers on flat planes, so they shrink toward the horizon; high first, low in front
     float sx = (p.x-res.x*0.5)/hz;
     float glow = sun_k*exp(-length((p-sun.xy)*vec2(0.8,1.3))/hz*2.2);
-    float mglow = moon_k*moon_dark*exp(-md/hz*4.0);
+    float mglow = moon_k*moon_dark*exp(-length(p-moon.xy)/hz*4.0);
     for(int l=2;l>=0;l--){
       if(cthr[l] > 1.5) continue;
       float inv = 1.0/(e*(l==0?1.0:0.8)+(l==0?0.20:0.26));
@@ -229,27 +291,9 @@ void main(){
       cc += vec3(0.45,0.42,0.62)*mglow*(1.0-body*0.7);
       cc += vec3(0.15,0.85,0.5)*aur_k*0.05*(1.0-body);
       cc += vec3(0.62,0.46,0.74)*flash*(0.10+0.42*lift);
-      c = mix(c, cc, a);
+      o = vec4(cc*a, a) + o*(1.0-a);
     }
-    c = mix(c, hor_c*0.8+vec3(0.03), fog*(0.35+0.5*(1.0-e)));
-    c += vec3(0.14,0.03,0.08)*flash;
-    c += floor_c*hor_k*0.8*exp(-(hz-p.y)/(7.0*u));   // horizon glow
-  } else {
-    float s = (p.y-hz)/(res.y-hz), f = pow(s, 1.0/2.2);
-    c = vec3(0.012,0.004,0.024) + vec3(0.09,0.02,0.05)*flash;
-    float gy = f*14.0-grid, wy = max(fwidth(f*14.0),1e-4), dy = abs(fract(gy+0.5)-0.5)/wy;
-    float lx = (p.x-res.x*0.5)/(res.x*(0.02+0.14*s)), wx = 1.0/(res.x*(0.02+0.14*s)), dx = abs(fract(lx+0.5)-0.5)/wx;
-    float hw = max(0.8,u), near = smoothstep(0.0,0.05,s);
-    c += floor_c*floor_k*(0.3+f)*(smoothstep(hw+0.8,hw-0.6,dy)+0.22*exp(-dy/(5.0*u)))*min(1.0,0.25/wy+near*0.3);
-    if(abs(lx) < 24.5) c += vec3(0.227,0.047,0.086)*pk*(1.0+2.5*flash)*(smoothstep(hw+0.8,hw-0.6,dx)+0.2*exp(-dx/(5.0*u)));
-    c += floor_c*hor_k*exp(-(p.y-hz)/(9.0*u));
-    c += vec3(1.0,0.25,0.35)*sun_k*0.10*exp(-abs(p.x-sun.x)/(sun.z*1.4))*exp(-s*3.0);  // sun on the floor
-    c = mix(c, hor_c*0.6, fog*0.45*exp(-s*3.0));
-  }
-  c *= pk;
-  if(mod(floor(p.y), max(3.0,floor(4.0*u))) < 1.0) c *= 0.55;                          // scanlines
-  c += (h2(ivec2(gl_FragCoord.xy))-0.5)/255.0;                                         // no banding
-  frag = vec4(c, 1.0);
+    frag = o;
 }"""
 
 PART_FS = """#version 330
@@ -299,6 +343,17 @@ void main(){
   vec2 pos = on > 0.0 ? vec2(x,y)+q*size*1.7 : vec2(-9999.0);
   gl_Position = vec4(pos.x/res.x*2.0-1.0, 1.0-pos.y/res.y*2.0, 0.0, 1.0); }"""
 
+WIND_VS = COMMON + """
+uniform float ph, dirx, len, k; out vec2 q; flat out vec3 col; flat out float shape;
+void main(){                                          // solar wind: fine streaks flowing away from the sun
+  int id = gl_InstanceID; float d = h2(ivec2(id,51)), a = h2(ivec2(id,52));
+  float f = fract(a+ph*(0.5+d)), x = dirx > 0.0 ? f : 1.0-f; x = (x*1.2-0.1)*res.x;
+  float y = hz*(0.03+0.80*h2(ivec2(id,53)))+sin(f*9.0+a*20.0)*10.0*u, L = len*(0.5+d);
+  vec2 v = vec2(gl_VertexID & 1, gl_VertexID >> 1); shape = 0.0; q = vec2(v.x*2.0-1.0, v.y);
+  col = mix(vec3(0.55,0.60,1.0),vec3(1.0,0.70,0.90),a)*k*(0.35+0.65*d);
+  vec2 pos = vec2(x+dirx*L*(v.y-0.5), y+q.x*u*(1.0+1.6*d));
+  gl_Position = vec4(pos.x/res.x*2.0-1.0, 1.0-pos.y/res.y*2.0, 0.0, 1.0); }"""
+
 SEG_VS = """#version 330
 uniform vec2 res; in vec4 seg; in float w; in vec3 c; out vec2 p; flat out vec4 s; flat out float hw; flat out vec3 col;
 void main(){ vec2 d = seg.zw-seg.xy; float L = length(d); d = L > 0.01 ? d/L : vec2(1,0); vec2 n = vec2(-d.y,d.x);
@@ -318,23 +373,45 @@ uniform sampler2D tex; uniform vec3 col; in vec2 uv; out vec4 frag;
 void main(){ frag = vec4(col*texture(tex, uv).r, 0.0); }"""
 
 
+PIC_FS = """#version 330
+uniform sampler2D tex; uniform float k; in vec2 uv; out vec4 frag;
+void main(){ vec4 c = texture(tex, uv); if(c.a < 0.002) discard; frag = vec4(c.rgb*k, c.a); }"""
+
+
 class Scene:
     def __init__(self, ctx, W, H):
         self.ctx, self.W, self.H, self.u, self.hz = ctx, W, H, min(W, H) / 1000, H * 0.72
         octaves = os.environ.get("SKY_OCTAVES", "5")
-        self.p_sky = ctx.program(vertex_shader=QUAD_VS, fragment_shader=SKY_FS.replace("OCT", octaves))
+        self.p_sky = ctx.program(vertex_shader=QUAD_VS, fragment_shader=SKY_FS)
+        self.p_cloud = ctx.program(vertex_shader=QUAD_VS, fragment_shader=CLOUD_FS.replace("OCT", octaves))
+        cw, ch = max(16, int(W / CLOUD_DIV)), max(16, int(self.hz / CLOUD_DIV))
+        self.cloud_tex = ctx.texture((cw, ch), 4, dtype="f2")
+        self.cloud_tex.repeat_x = self.cloud_tex.repeat_y = False
+        self.cloud_fbo = ctx.framebuffer([self.cloud_tex])
+        self.frame_n = 0
         self.p_rain = ctx.program(vertex_shader=RAIN_VS, fragment_shader=PART_FS)
         self.p_snow = ctx.program(vertex_shader=SNOW_VS, fragment_shader=PART_FS)
+        self.p_wind = ctx.program(vertex_shader=WIND_VS, fragment_shader=PART_FS)
         self.p_seg = ctx.program(vertex_shader=SEG_VS, fragment_shader=SEG_FS)
         self.p_text = ctx.program(vertex_shader=TEXT_VS, fragment_shader=TEXT_FS)
-        self.va = {n: ctx.vertex_array(getattr(self, "p_" + n), []) for n in ("sky", "rain", "snow", "text")}
+        self.p_pic = ctx.program(vertex_shader=TEXT_VS, fragment_shader=PIC_FS)
+        self.va = {n: ctx.vertex_array(getattr(self, "p_" + n), []) for n in ("sky", "cloud", "rain", "snow", "text", "pic", "wind")}
         self.seg_buf = ctx.buffer(reserve=8 * 4 * 160, dynamic=True)
         self.va_seg = ctx.vertex_array(self.p_seg, [(self.seg_buf, "4f 1f 3f /i", "seg", "w", "c")])
-        for p in (self.p_sky, self.p_rain, self.p_snow, self.p_seg, self.p_text):
+        for p in (self.p_sky, self.p_cloud, self.p_rain, self.p_snow, self.p_seg, self.p_text, self.p_pic, self.p_wind):
             self.set(p, res=(W, H), u=self.u, hz=self.hz)
+        self.set(self.p_cloud, csize=(cw, ch))
         self.set(self.p_rain, count=N_RAIN)
         self.set(self.p_snow, count=N_SNOW)
         self.wx, self.space, self.vit = Weather(), sky.SpaceData(), sky.Vitals()
+        self.fc = Forecast(location)          # also feeds the time-lapse and the snow on the ground
+        self.panel, self.panel_tex, self.demo_t0, self.demo_wait, self.ground = None, None, None, False, 0.0
+        if PANEL:
+            path = subprocess.run(["fc-match", "-f", "%{file}", "Monospace:bold"], capture_output=True, text=True).stdout.strip()
+            self.panel = Panel(W, H, self.fc, path)
+            self.panel.extra = self.panel_extra
+        self.fx = dict(uv=0.0, haze=0.0, chance=0.0, ice=0.0, wind=0.0)
+        self.wind_ph, self.marks, self.marks_day = 0.0, (-999.0, -999.0, 0.0), None
         self.t0 = self.last = time.monotonic()
         self.slow_t = -99.0
         self.rain = self.snow = self.flash = self.slant = self.aur = self.star = self.grid = self.fog = 0.0
@@ -352,6 +429,39 @@ class Scene:
             if k in p:                       # the compiler drops unused uniforms
                 p[k].value = v
 
+    def panel_extra(self):
+        if not self.moon:
+            return {}
+        e = self.moon[3]
+        name = ("new", "waxing crescent", "first quarter", "waxing gibbous", "full", "waning gibbous",
+                "last quarter", "waning crescent")[int((e / TAU * 8 + .5) % 8)]
+        return {"moon": f"{name} {(1 - math.cos(e)) * 50:.0f}%"}
+
+    def demo(self, now):
+        """Time-lapse: play the next 24 h of the forecast, then go back to live. -> simulated time or None"""
+        if self.demo_wait and self.fc and self.fc.hourly:
+            self.demo_wait, self.demo_t0 = False, now
+            self.live = {k: getattr(self.wx, k) for k in ("kind", "level", "wind_x", "speed", "temp", "label", "cloud", "layers", "fog")}
+            self.real_offset, self.real_test, sky.TEST_MODE = sky.TIME_OFFSET, sky.TEST_MODE, True
+            print("time-lapse started", flush=True)
+        if self.demo_t0 is None:
+            return None
+        f, start = (now - self.demo_t0) / DEMO_SECS, time.time()
+        if f >= 1:
+            self.demo_t0, sky.TIME_OFFSET, sky.TEST_MODE = None, self.real_offset, self.real_test
+            for k, v in self.live.items():
+                setattr(self.wx, k, v)
+            print("time-lapse finished", flush=True)
+            return None
+        ts = start + f * 86400
+        sky.TIME_OFFSET, h, w = f * 86400, self.fc.at(ts), self.wx
+        w.kind, w.level, w.label = WMO.get(int(h["weather_code"]), ("clear", 0, ""))
+        w.temp, w.speed, w.fog = h["temperature_2m"], h["wind_speed_10m"], 1.0 if h["weather_code"] in (45, 48) else 0.0
+        w.wind_x = -math.sin(math.radians(h["wind_direction_10m"])) * min(1.0, w.speed / 50)
+        w.layers = tuple(h["cloud_cover_" + n] / 100 for n in ("low", "mid", "high"))
+        w.cloud = 1 - math.prod(1 - x for x in w.layers)
+        return ts
+
     def sky_xy(self, alt, az):               # south in the middle, east left, west right
         a = (az % 360) - 180
         return self.W / 2 + a / 360 * self.W, self.hz - max(alt, -10) / 90 * self.hz * 0.95
@@ -366,6 +476,24 @@ class Scene:
             ra, dec, mlam = sky.moon_radec(d)
             alt, az = sky.alt_az(ra, dec, d, lat, lon)
             self.moon = (alt, *self.sky_xy(alt, az), (mlam - slam) % TAU)
+            # where the sun comes up and goes down today
+            day = time.strftime("%j", time.localtime(ts))
+            if day != self.marks_day:
+                self.marks_day, prev, xs = day, None, {}
+                noon = time.mktime(time.localtime(ts)[:3] + (12, 0, 0, 0, 0, -1))
+                for i in range(-144, 145):
+                    t5 = noon + i * 300
+                    r5, d5, _ = sky.sun_radec(sky.days_j2000(t5))
+                    al, az5 = sky.alt_az(r5, d5, sky.days_j2000(t5), lat, lon)
+                    if prev is not None and (prev < -0.8) != (al < -0.8):
+                        xs["rise" if al > prev else "set"] = self.sky_xy(0, az5)[0]
+                    prev = al
+                self.marks = (xs.get("rise", -9999.0), xs.get("set", -9999.0), 0.42)
+            later = sky.sun_radec(sky.days_j2000(ts + 600))
+            rising = sky.alt_az(later[0], later[1], sky.days_j2000(ts + 600), lat, lon)[0] > self.sun_alt
+            self.gold = (max(0.0, 1 - abs(self.sun_alt + 1) / 8) * 0.34 * (1 - 0.6 * self.wx.cloud),
+                         (1.0, 0.62, 0.42) if rising else (1.0, 0.34, 0.20))
+            self.set(self.p_sky, gold_k=self.gold[0], gold_c=self.gold[1], marks=self.marks)
         cl = self.wx.cloud
         top, hor = sky.sky_palette(self.sun_alt)
         grey = lambda c: (sum(c) / 3 * 0.8,) * 2 + (sum(c) / 3 * 0.95,)
@@ -381,17 +509,19 @@ class Scene:
             s["moon"] = (self.moon[1], self.moon[2], 0.032 * self.H, self.moon[3])
         s.update(moon_k=mk, moon_dark=dark if mk else 0.0)
         self.set(self.p_sky, **s)
+        self.set(self.p_cloud, **s)
 
     def draw(self):
         now = time.monotonic()
         dt, t = min(0.1, now - self.last), now - self.t0
         self.last = now
+        sim = self.demo(now)
         ts, loc, wx = sky.sky_now(), self.loc, self.wx
-        if now - self.slow_t > 2:
+        if now - self.slow_t > (0.1 if sim else 2):
             self.slow_t, self.loc = now, location()
             self.slow(ts, self.loc)
             loc = self.loc
-        ease = 1.0 if SHOT else min(1.0, dt * (0.6 if not self.first else 3))
+        ease = 1.0 if SHOT else min(1.0, dt * (0.6 if not self.first and not sim else 3))
         self.rain += ((wx.level if wx.kind in ("rain", "storm") else 0) - self.rain) * ease
         self.snow += ((wx.level if wx.kind == "snow" else 0) - self.snow) * ease
         self.slant += (wx.wind_x * 0.35 - self.slant) * ease
@@ -399,7 +529,7 @@ class Scene:
         # clouds: coverage per layer eases to the live value; always drifting sideways
         want = -1.0 if wx.wind_x < -0.02 else 1.0
         self.dir += (want - self.dir) * min(1.0, dt * 0.3)
-        speed = 0.010 + 0.0011 * min(80.0, wx.speed)
+        speed = (0.010 + 0.0011 * min(80.0, wx.speed)) * (6 if sim else 1)
         thr, veil = [], []
         for i in range(3):
             self.lay[i] += (wx.layers[i] - self.lay[i]) * min(1.0, ease * 0.5 if not SHOT else 1)
@@ -413,27 +543,59 @@ class Scene:
         self.flash = self._storm(now, dt)
         dark = max(0.0, min(1.0, (-self.sun_alt - 8) / 6))
         kp = self.space.kp
-        k2 = 1.0 if SHOT else min(1.0, dt * 0.5)
+        k2 = 1.0 if SHOT else min(1.0, dt * (3 if sim else 0.5))
+        fc, env = self.fc, sky._env_float
+        pick = lambda name, v: v if env(name) is None else env(name)
+        hr = fc.at(ts) or {}
+        depth = pick("SKY_SNOW", hr.get("snow_depth", 0) if sim else fc.now.get("snow_depth") or 0)
+        aqi, wind = pick("SKY_AQI", fc.aqi or 0), pick("SKY_SOLARWIND", fc.wind or 0)
+        want_fx = dict(uv=min(1.0, pick("SKY_UV", hr.get("uv_index", 0)) / 9) ** 0.7,
+                       haze=min(0.9, max(0.0, (aqi - 35) / 165) ** 0.7),
+                       chance=max(0.0, min(1.0, (pick("SKY_KPMAX", fc.kp_max or 0) - 2.7) / 3)) * dark * (1 - 0.6 * cloud),
+                       ice=pick("SKY_ICE", 1.0 if "FREEZING" in wx.label and wx.kind == "rain" else 0.0),
+                       wind=max(0.0, min(1.0, (wind - 250) / 550)) if wind else 0.0)
+        for n, v in want_fx.items():
+            self.fx[n] += (v - self.fx[n]) * k2
+        fx = self.fx
+        self.wind_ph = (self.wind_ph + dt * (0.006 + 0.05 * fx["wind"])) % 1024
+        self.ground += (min(1.0, depth / 0.12) ** 0.5 * (depth > 0.004) - self.ground) * k2
         self.aur += (max(0.0, min(1.0, (kp - 3.3) / 3.5)) * dark - self.aur) * k2
         self.star += (max(0.0, min(1.0, (-self.sun_alt - 5) / 10)) * (1 - 0.5 * cloud) - self.star) * k2
         if kp >= 5 and dark > 0.5 and cloud < 0.6 and time.time() - self.aurora_told > 6 * 3600:
             self.aurora_told = time.time()
             sky.notify("Northern lights possible", f"Kp index {kp:.1f}. Go outside and look north!")
-        self.grid = (self.grid + dt * 0.6 * self.vit.grid_speed()) % 1
+        self.grid = (self.grid + dt * 0.6 * self.vit.grid_speed()) % 256     # distance travelled, in rows
+        if TRAVEL is not None:
+            self.grid = TRAVEL
         breathe = 0.85 + 0.15 * math.sin(t * 1.3)
         fk, heat = 1 + 2.5 * self.flash, self.vit.heat()
         fc = SEC + (np.array((255, 130, 25)) / 255 - SEC) * heat
-        self.set(self.p_sky, flash=self.flash, pk=pk, grid=self.grid, floor_c=tuple(fc), floor_k=0.3 * fk,
+        self.set(self.p_sky, flash=self.flash, pk=pk, grid=self.grid % 1, travel=self.grid, floor_c=tuple(fc), floor_k=0.3 * fk,
                  hor_k=0.42 * breathe * fk, star_k=self.star, twinkle=(t * 1.3) % (TAU * 100), aur_k=self.aur,
                  aph=((t * .12) % TAU, (t * .3) % TAU, (t * .55) % TAU, (t * .21) % TAU),
-                 aph2=((t * .4) % TAU, (t * .25) % 256, (t * .4) % 256), cthr=tuple(thr), cveil=tuple(veil),
-                 coff=tuple(self.off), cmorph=self.morph, fog=self.fog)
+                 aph2=((t * .4) % TAU, (t * .25) % 256, (t * .4) % 256), fog=self.fog, clouds=0, ground=self.ground, uvk=fx["uv"], haze=fx["haze"], chance=fx["chance"], ice=fx["ice"],
+                 rayph=(t * 0.05) % TAU,
+                 cloud_on=1.0 if min(thr) < 2 else 0.0)
         ctx = self.ctx
         ctx.disable(moderngl.BLEND)
+        # clouds drift slowly: every second frame is enough, except during lightning
+        if min(thr) < 2 and (self.frame_n % CLOUD_EVERY == 0 or self.flash):
+            self.set(self.p_cloud, flash=self.flash, aur_k=self.aur, cthr=tuple(thr), cveil=tuple(veil),
+                     coff=tuple(self.off), cmorph=self.morph)
+            self.cloud_fbo.use()
+            self.va["cloud"].render(moderngl.TRIANGLE_STRIP, vertices=3)
+        self.frame_n += 1
+        ctx.screen.use()
+        self.cloud_tex.use(0)
         self.va["sky"].render(moderngl.TRIANGLE_STRIP, vertices=3)
         ctx.enable(moderngl.BLEND)
         ctx.blend_func = moderngl.ONE, moderngl.ONE
         pt = t % 4096
+        if wind:
+            night = max(0.0, min(1.0, -self.sun_alt / 10))
+            self.set(self.p_wind, ph=self.wind_ph, dirx=1.0 if self.sun[0] < self.W / 2 else -1.0,
+                     len=(26 + 120 * fx["wind"]) * self.u, k=(0.16 + 0.34 * fx["wind"]) * (0.35 + 0.65 * night) * (1 - 0.75 * cloud) * pk)
+            self.va["wind"].render(moderngl.TRIANGLE_STRIP, vertices=4, instances=int(24 + 150 * fx["wind"]))
         if self.rain > 0.005:
             core = (SEC + (np.array((.92, .94, 1)) - SEC) * 0.4) * 0.75 * pk
             self.set(self.p_rain, t=pt, level=self.rain, slant=self.slant, c_core=tuple(core))
@@ -449,7 +611,9 @@ class Scene:
             a = np.array(segs[:160], np.float32)
             self.seg_buf.write(a.tobytes())
             self.va_seg.render(moderngl.TRIANGLE_STRIP, vertices=4, instances=len(a))
-        if HUD:
+        if self.panel:
+            self._panel(ts, wx, kp, pk, sim)
+        elif HUD:
             s = time.strftime("%H:%M")
             if wx.label:
                 s += f"  //  {wx.label}" + (f" {wx.temp:.0f}°C" if wx.temp is not None else "")
@@ -458,6 +622,41 @@ class Scene:
                 s += f"  //  KP {kp:.1f}"
             self.text("hud", s, self.W / 2, self.H * 0.925, 17, (.74 * pk, .47 * pk, .55 * pk), True)
         self.first = self.first and t < 6
+
+    def _panel(self, ts, wx, kp, pk, sim):
+        W, H, u, ctx = self.W, self.H, self.u, self.ctx
+        px, self.panel.ready = self.panel.ready, None
+        if px:
+            if not self.panel_tex:
+                self.panel_tex = ctx.texture((W, H), 4)
+            self.panel_tex.write(px)
+        if self.panel_tex:
+            ctx.blend_func = moderngl.ONE, moderngl.ONE_MINUS_SRC_ALPHA
+            self.panel_tex.use(0)
+            self.set(self.p_pic, box=(0, 0, W, H), tex=0, k=pk)
+            self.va["pic"].render(moderngl.TRIANGLE_STRIP, vertices=4)
+            ctx.blend_func = moderngl.ONE, moderngl.ONE
+        ink, dim = (.95 * pk, .87 * pk, .91 * pk), (.78 * pk, .58 * pk, .67 * pk)
+        lt = time.localtime(ts - ts % 900 if sim else ts)
+        m = 44 * u
+        self.text("clock", time.strftime("%H:%M", lt), m, 74 * u, 92, ink, 0)
+        self.text("date", ("FORECAST  " if sim else "") + time.strftime("%A %d %B", lt).upper(), m + 4 * u, 146 * u, 23, dim, 0)
+        if wx.temp is not None:
+            now = self.fc.now
+            self.text("temp", f"{wx.temp:.0f}°", W - m, 74 * u, 92, ink, 1)
+            self.text("sky", wx.label, W - m, 146 * u, 23, ink, 1)
+            if sim:
+                s = f"WIND {wx.speed:.0f} KM/H   CLOUD {wx.cloud * 100:.0f}%"
+            elif now:
+                s = f"FEELS {now['apparent_temperature']:.0f}°  WIND {now['wind_speed_10m']:.0f} KM/H  HUM {now['relative_humidity_2m']:.0f}%"
+            else:
+                s = f"CLOUD {wx.cloud * 100:.0f}%"
+            self.text("more", s, W - m, 178 * u, 19, dim, 1)
+        if sim and self.panel.graph:                      # marker moving along the hourly graph
+            x0, x1, y0, y1, t0, t1 = self.panel.graph
+            x = x0 + max(0, min(1, (ts - t0) / (t1 - t0))) * (x1 - x0)
+            self.seg_buf.write(np.array([(x, y0, x, y1, 1.0 * u, .9, .8, .85)], np.float32).tobytes())
+            self.va_seg.render(moderngl.TRIANGLE_STRIP, vertices=4, instances=1)
 
     def _storm(self, now, dt):
         W, H, hz = self.W, self.H, self.hz
@@ -546,7 +745,7 @@ class Scene:
             hit = self.texts[slot] = (s, self.ctx.texture((w, h), 1, img.tobytes(), alignment=1), w, h)
         _, tex, w, h = hit
         tex.use(0)
-        self.set(self.p_text, box=(round(x - (w / 2 if centre else 0)), round(y - h / 2), w, h), col=col, tex=0)
+        self.set(self.p_text, box=(round(x - (w / 2 if centre is True else w if centre == 1 else 0)), round(y - h / 2), w, h), col=col, tex=0)
         self.va["text"].render(moderngl.TRIANGLE_STRIP, vertices=4)
 
 
@@ -589,6 +788,8 @@ def main():
     print("GL:", ctx.info["GL_RENDERER"], f"{W}x{H}", flush=True)
     sc = Scene(ctx, W, H)
     sc.loc = location()
+    sc.demo_wait = os.environ.get("SKY_DEMO") == "1"
+    signal.signal(signal.SIGUSR1, lambda *a: setattr(sc, "demo_wait", sc.demo_t0 is None))
     start = nxt = time.monotonic()
     check, n, q, gpu, cpu0 = start + 2, 0, ctx.query(time=True) if BENCH else None, [], None
     while not glfw.window_should_close(win):
@@ -611,7 +812,7 @@ def main():
                 break
         else:
             sc.draw()
-        if SHOT and now - start > 7 and (sc.wx.kind != "storm" or sc.bolt_k > 0.8):
+        if SHOT and now - start > float(os.environ.get("SKY_SHOT_AT", "9")) and (sc.wx.kind != "storm" or sc.bolt_k > 0.8):
             from PIL import Image
             img = Image.frombytes("RGB", (W, H), ctx.screen.read(viewport=(0, 0, W, H), components=3, alignment=1))
             img.transpose(Image.FLIP_TOP_BOTTOM).save(SHOT)
