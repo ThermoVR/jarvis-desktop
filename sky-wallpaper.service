@@ -1,0 +1,19 @@
+[Unit]
+Description=Living sky wallpaper (live weather and space weather)
+PartOf=graphical-session.target
+After=graphical-session.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Environment=SKY_FPS=30
+# Laptops with a second NVIDIA chip: uncomment to draw on it instead of the built-in graphics
+#Environment=__NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia
+ExecStartPre=/bin/sleep 3
+ExecStart=/usr/bin/python3 %h/.local/share/sky-wallpaper/sky_gpu.py
+Restart=on-failure
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=graphical-session.target

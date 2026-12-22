@@ -1,7 +1,7 @@
 """Living sky for the face wallpaper: real sun / moon / stars, northern lights, ISS flyovers,
 meteor showers, and the computer's "vital signs".
 
-Everything is computed for the location in ~/.config/hey-claude/weather.conf (never shown).
+Everything is computed for the location in ~/.config/sky-wallpaper/location.conf (never shown).
 Data: NOAA SWPC (Kp index), CelesTrak (ISS orbit, cached for a day), Open-Meteo (via Weather).
 
 Testing overrides (environment):
@@ -64,7 +64,7 @@ def notify(title, body, icon="weather-clear-night"):
         print(f"notify (suppressed in test mode): {title} / {body}", flush=True)
         return
     try:
-        subprocess.Popen(["notify-send", "-a", "Jarvis sky", "-i", icon, title, body],
+        subprocess.Popen(["notify-send", "-a", "Sky wallpaper", "-i", icon, title, body],
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError:
         pass
